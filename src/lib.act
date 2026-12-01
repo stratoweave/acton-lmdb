@@ -125,8 +125,14 @@ class KeySizeError(BadValsizeError):
         self.max_size = max_size
         self.error_message = "Key size exceeds maximum"
 
+
+extension KeySizeError(Show):
     def __str__(self) -> str:
         return "Key size {len(self.key)} exceeds maximum {self.max_size}"
+
+    def __repr__(self) -> str:
+        base: BaseException = self
+        return repr(base)
 
 pure def version() -> str:
     """Get LMDB version
@@ -1410,3 +1416,20 @@ actor _test_write_cursor_stress_with_explicit_write_transactions(t: testing.EnvT
         await async fs.rmtree(db_path)
         await async fs.rmdir(db_path)
         t.success()
+
+
+def _test_key_size_error_show():
+    pure def rendered[A(Show)](error: A) -> str:
+        return str(error)
+
+    error = KeySizeError(b"abc", 2)
+    expected = "Key size 3 exceeds maximum 2"
+    expected_repr = error._name() + "('Key size exceeds maximum')"
+    testing.assertEqual(str(error), expected)
+    testing.assertEqual(rendered(error), expected)
+    testing.assertEqual(repr(error), expected_repr)
+    try:
+        raise error
+    except Exception as raised:
+        testing.assertEqual(str(raised), expected)
+        testing.assertEqual(repr(raised), expected_repr)
