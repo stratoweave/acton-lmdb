@@ -52,6 +52,28 @@ static void raise_lmdb_error(const char *op, int rc) {
     }
 }
 
+// The environment, transaction and cursor handles are C memory from LMDB.
+// Acton keeps them in ?cptr values, which a restore from the database and
+// deserialize give back as None, so NULL here: a closed handle. Using one
+// raises InvalidStateError, closing or aborting one does nothing.
+static MDB_env *lmdb_env(void *env) {
+    if (env == NULL)
+        RAISE(lmdbQ_libQ_InvalidStateError, actStrFromCString("Database is closed"));
+    return env;
+}
+
+static MDB_txn *lmdb_txn(void *txn) {
+    if (txn == NULL)
+        RAISE(lmdbQ_libQ_InvalidStateError, actStrFromCString("Transaction is closed"));
+    return txn;
+}
+
+static MDB_cursor *lmdb_cursor(void *cursor) {
+    if (cursor == NULL)
+        RAISE(lmdbQ_libQ_InvalidStateError, actStrFromCString("Cursor is closed"));
+    return cursor;
+}
+
 /* Method dispatch target for proc def _pin_affinity() in WriteTransaction */
 $R lmdbQ_libQ_WriteTransactionD__pin_affinityG_local(lmdbQ_libQ_WriteTransaction self, $Cont c$cont) {
     pin_actor_affinity();
@@ -139,12 +161,12 @@ B_tuple lmdbQ_libQ__env_create_and_open(B_str path, int64_t max_size) {
     // Get max key size for this environment
     int max_key_size = mdb_env_get_maxkeysize(env);
 
-    // Return (env_ptr, dbi, max_key_size) as tuple
-    return $NEWTUPLE(3, to$int((intptr_t)env), to$int((int)dbi), to$int(max_key_size));
+    // Return (env, dbi, max_key_size) as tuple, with env boxed as a cptr
+    return $NEWTUPLE(3, toB_cptr(env), to$int((int)dbi), to$int(max_key_size));
 }
 
-B_NoneType lmdbQ_libQ__put(int64_t env_ptr, int64_t dbi, B_bytes key, B_bytes value) {
-    MDB_env *env = (MDB_env*)(intptr_t)env_ptr;
+B_NoneType lmdbQ_libQ__put($WORD env_ptr, int64_t dbi, B_bytes key, B_bytes value) {
+    MDB_env *env = lmdb_env(env_ptr);
     MDB_txn *txn;
     MDB_val mkey, mval;
     int rc;
@@ -173,8 +195,8 @@ B_NoneType lmdbQ_libQ__put(int64_t env_ptr, int64_t dbi, B_bytes key, B_bytes va
     return B_None;
 }
 
-B_bytes lmdbQ_libQ__get(int64_t env_ptr, int64_t dbi, B_bytes key) {
-    MDB_env *env = (MDB_env*)(intptr_t)env_ptr;
+B_bytes lmdbQ_libQ__get($WORD env_ptr, int64_t dbi, B_bytes key) {
+    MDB_env *env = lmdb_env(env_ptr);
     MDB_txn *txn;
     MDB_val mkey, mval;
     int rc;
@@ -203,8 +225,8 @@ B_bytes lmdbQ_libQ__get(int64_t env_ptr, int64_t dbi, B_bytes key) {
     return result;
 }
 
-bool lmdbQ_libQ__delete(int64_t env_ptr, int64_t dbi, B_bytes key) {
-    MDB_env *env = (MDB_env*)(intptr_t)env_ptr;
+bool lmdbQ_libQ__delete($WORD env_ptr, int64_t dbi, B_bytes key) {
+    MDB_env *env = lmdb_env(env_ptr);
     MDB_txn *txn;
     MDB_val mkey;
     int rc;
@@ -234,8 +256,10 @@ bool lmdbQ_libQ__delete(int64_t env_ptr, int64_t dbi, B_bytes key) {
     return true;
 }
 
-B_NoneType lmdbQ_libQ__close(int64_t env_ptr, int64_t dbi) {
-    MDB_env *env = (MDB_env*)(intptr_t)env_ptr;
+B_NoneType lmdbQ_libQ__close($WORD env_ptr, int64_t dbi) {
+    MDB_env *env = env_ptr;
+    if (env == NULL)
+        return B_None;
     // Force a synchronous flush to disk before closing
     int rc = mdb_env_sync(env, 1);
     if (rc != 0) {
@@ -251,28 +275,28 @@ B_NoneType lmdbQ_libQ__close(int64_t env_ptr, int64_t dbi) {
 
 // Transaction functions
 
-int64_t lmdbQ_libQ__txn_begin_read(int64_t env_ptr) {
-    MDB_env *env = (MDB_env*)(intptr_t)env_ptr;
+$WORD lmdbQ_libQ__txn_begin_read($WORD env_ptr) {
+    MDB_env *env = lmdb_env(env_ptr);
     MDB_txn *txn;
     int rc = mdb_txn_begin(env, NULL, MDB_RDONLY, &txn);
     if (rc != 0) {
         raise_lmdb_error("mdb_txn_begin(read)", rc);
     }
-    return (int64_t)(intptr_t)txn;
+    return txn;
 }
 
-int64_t lmdbQ_libQ__txn_begin_write(int64_t env_ptr) {
-    MDB_env *env = (MDB_env*)(intptr_t)env_ptr;
+$WORD lmdbQ_libQ__txn_begin_write($WORD env_ptr) {
+    MDB_env *env = lmdb_env(env_ptr);
     MDB_txn *txn;
     int rc = mdb_txn_begin(env, NULL, 0, &txn);
     if (rc != 0) {
         raise_lmdb_error("mdb_txn_begin(write)", rc);
     }
-    return (int64_t)(intptr_t)txn;
+    return txn;
 }
 
-B_NoneType lmdbQ_libQ__txn_commit(int64_t txn_ptr) {
-    MDB_txn *txn = (MDB_txn*)(intptr_t)txn_ptr;
+B_NoneType lmdbQ_libQ__txn_commit($WORD txn_ptr) {
+    MDB_txn *txn = lmdb_txn(txn_ptr);
     int rc = mdb_txn_commit(txn);
     if (rc != 0) {
         raise_lmdb_error("mdb_txn_commit", rc);
@@ -280,14 +304,15 @@ B_NoneType lmdbQ_libQ__txn_commit(int64_t txn_ptr) {
     return B_None;
 }
 
-B_NoneType lmdbQ_libQ__txn_abort(int64_t txn_ptr) {
-    MDB_txn *txn = (MDB_txn*)(intptr_t)txn_ptr;
-    mdb_txn_abort(txn);
+B_NoneType lmdbQ_libQ__txn_abort($WORD txn_ptr) {
+    MDB_txn *txn = txn_ptr;
+    if (txn != NULL)
+        mdb_txn_abort(txn);
     return B_None;
 }
 
-B_NoneType lmdbQ_libQ__txn_put(int64_t txn_ptr, int64_t dbi, B_bytes key, B_bytes value) {
-    MDB_txn *txn = (MDB_txn*)(intptr_t)txn_ptr;
+B_NoneType lmdbQ_libQ__txn_put($WORD txn_ptr, int64_t dbi, B_bytes key, B_bytes value) {
+    MDB_txn *txn = lmdb_txn(txn_ptr);
     MDB_val mkey, mval;
 
     mkey.mv_size = key->nbytes;
@@ -302,8 +327,8 @@ B_NoneType lmdbQ_libQ__txn_put(int64_t txn_ptr, int64_t dbi, B_bytes key, B_byte
     return B_None;
 }
 
-B_bytes lmdbQ_libQ__txn_get(int64_t txn_ptr, int64_t dbi, B_bytes key) {
-    MDB_txn *txn = (MDB_txn*)(intptr_t)txn_ptr;
+B_bytes lmdbQ_libQ__txn_get($WORD txn_ptr, int64_t dbi, B_bytes key) {
+    MDB_txn *txn = lmdb_txn(txn_ptr);
     MDB_val mkey, mval;
 
     mkey.mv_size = key->nbytes;
@@ -320,8 +345,8 @@ B_bytes lmdbQ_libQ__txn_get(int64_t txn_ptr, int64_t dbi, B_bytes key) {
     return actBytesFromCStringLengthCopy(mval.mv_data, mval.mv_size);
 }
 
-bool lmdbQ_libQ__txn_delete(int64_t txn_ptr, int64_t dbi, B_bytes key) {
-    MDB_txn *txn = (MDB_txn*)(intptr_t)txn_ptr;
+bool lmdbQ_libQ__txn_delete($WORD txn_ptr, int64_t dbi, B_bytes key) {
+    MDB_txn *txn = lmdb_txn(txn_ptr);
     MDB_val mkey;
 
     mkey.mv_size = key->nbytes;
@@ -338,27 +363,27 @@ bool lmdbQ_libQ__txn_delete(int64_t txn_ptr, int64_t dbi, B_bytes key) {
 
 // Cursor functions
 
-int64_t lmdbQ_libQ__cursor_open(int64_t txn_ptr, int64_t dbi) {
-    MDB_txn *txn = (MDB_txn*)(intptr_t)txn_ptr;
+$WORD lmdbQ_libQ__cursor_open($WORD txn_ptr, int64_t dbi) {
+    MDB_txn *txn = lmdb_txn(txn_ptr);
     MDB_cursor *cursor;
 
     int rc = mdb_cursor_open(txn, (MDB_dbi)dbi, &cursor);
     if (rc != 0) {
         raise_lmdb_error("mdb_cursor_open", rc);
     }
-    return (int64_t)(intptr_t)cursor;
+    return cursor;
 }
 
-B_NoneType lmdbQ_libQ__cursor_close(int64_t cursor_ptr) {
-    MDB_cursor *cursor = (MDB_cursor*)(intptr_t)cursor_ptr;
+B_NoneType lmdbQ_libQ__cursor_close($WORD cursor_ptr) {
+    MDB_cursor *cursor = cursor_ptr;
     if (cursor != NULL) {
         mdb_cursor_close(cursor);
     }
     return B_None;
 }
 
-B_tuple lmdbQ_libQ__cursor_first(int64_t cursor_ptr) {
-    MDB_cursor *cursor = (MDB_cursor*)(intptr_t)cursor_ptr;
+B_tuple lmdbQ_libQ__cursor_first($WORD cursor_ptr) {
+    MDB_cursor *cursor = lmdb_cursor(cursor_ptr);
     MDB_val key, val;
 
     int rc = mdb_cursor_get(cursor, &key, &val, MDB_FIRST);
@@ -372,8 +397,8 @@ B_tuple lmdbQ_libQ__cursor_first(int64_t cursor_ptr) {
                         actBytesFromCStringLengthCopy(val.mv_data, val.mv_size));
 }
 
-B_tuple lmdbQ_libQ__cursor_last(int64_t cursor_ptr) {
-    MDB_cursor *cursor = (MDB_cursor*)(intptr_t)cursor_ptr;
+B_tuple lmdbQ_libQ__cursor_last($WORD cursor_ptr) {
+    MDB_cursor *cursor = lmdb_cursor(cursor_ptr);
     MDB_val key, val;
 
     int rc = mdb_cursor_get(cursor, &key, &val, MDB_LAST);
@@ -387,8 +412,8 @@ B_tuple lmdbQ_libQ__cursor_last(int64_t cursor_ptr) {
                         actBytesFromCStringLengthCopy(val.mv_data, val.mv_size));
 }
 
-B_tuple lmdbQ_libQ__cursor_next(int64_t cursor_ptr) {
-    MDB_cursor *cursor = (MDB_cursor*)(intptr_t)cursor_ptr;
+B_tuple lmdbQ_libQ__cursor_next($WORD cursor_ptr) {
+    MDB_cursor *cursor = lmdb_cursor(cursor_ptr);
     MDB_val key, val;
 
     int rc = mdb_cursor_get(cursor, &key, &val, MDB_NEXT);
@@ -402,8 +427,8 @@ B_tuple lmdbQ_libQ__cursor_next(int64_t cursor_ptr) {
                         actBytesFromCStringLengthCopy(val.mv_data, val.mv_size));
 }
 
-B_tuple lmdbQ_libQ__cursor_prev(int64_t cursor_ptr) {
-    MDB_cursor *cursor = (MDB_cursor*)(intptr_t)cursor_ptr;
+B_tuple lmdbQ_libQ__cursor_prev($WORD cursor_ptr) {
+    MDB_cursor *cursor = lmdb_cursor(cursor_ptr);
     MDB_val key, val;
 
     int rc = mdb_cursor_get(cursor, &key, &val, MDB_PREV);
@@ -417,8 +442,8 @@ B_tuple lmdbQ_libQ__cursor_prev(int64_t cursor_ptr) {
                         actBytesFromCStringLengthCopy(val.mv_data, val.mv_size));
 }
 
-B_tuple lmdbQ_libQ__cursor_seek(int64_t cursor_ptr, B_bytes seek_key) {
-    MDB_cursor *cursor = (MDB_cursor*)(intptr_t)cursor_ptr;
+B_tuple lmdbQ_libQ__cursor_seek($WORD cursor_ptr, B_bytes seek_key) {
+    MDB_cursor *cursor = lmdb_cursor(cursor_ptr);
     MDB_val key, val;
 
     key.mv_size = seek_key->nbytes;
@@ -436,8 +461,8 @@ B_tuple lmdbQ_libQ__cursor_seek(int64_t cursor_ptr, B_bytes seek_key) {
                         actBytesFromCStringLengthCopy(val.mv_data, val.mv_size));
 }
 
-B_tuple lmdbQ_libQ__cursor_seek_prefix(int64_t cursor_ptr, B_bytes prefix) {
-    MDB_cursor *cursor = (MDB_cursor*)(intptr_t)cursor_ptr;
+B_tuple lmdbQ_libQ__cursor_seek_prefix($WORD cursor_ptr, B_bytes prefix) {
+    MDB_cursor *cursor = lmdb_cursor(cursor_ptr);
     MDB_val key, val;
 
     key.mv_size = prefix->nbytes;
@@ -461,8 +486,8 @@ B_tuple lmdbQ_libQ__cursor_seek_prefix(int64_t cursor_ptr, B_bytes prefix) {
     return (B_tuple)B_None;
 }
 
-B_NoneType lmdbQ_libQ__cursor_put(int64_t cursor_ptr, B_bytes key, B_bytes value) {
-    MDB_cursor *cursor = (MDB_cursor*)(intptr_t)cursor_ptr;
+B_NoneType lmdbQ_libQ__cursor_put($WORD cursor_ptr, B_bytes key, B_bytes value) {
+    MDB_cursor *cursor = lmdb_cursor(cursor_ptr);
     MDB_val mkey, mval;
 
     mkey.mv_size = key->nbytes;
@@ -477,8 +502,8 @@ B_NoneType lmdbQ_libQ__cursor_put(int64_t cursor_ptr, B_bytes key, B_bytes value
     return B_None;
 }
 
-B_NoneType lmdbQ_libQ__cursor_delete(int64_t cursor_ptr) {
-    MDB_cursor *cursor = (MDB_cursor*)(intptr_t)cursor_ptr;
+B_NoneType lmdbQ_libQ__cursor_delete($WORD cursor_ptr) {
+    MDB_cursor *cursor = lmdb_cursor(cursor_ptr);
 
     int rc = mdb_cursor_del(cursor, 0);
     if (rc != 0) {
