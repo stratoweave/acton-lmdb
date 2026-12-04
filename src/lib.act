@@ -147,7 +147,9 @@ actor Db(cap: file.WriteFileCap, path: str, max_size: int=10485760):
     file locks to manage concurrent access and this breaks down if the same
     process opens the same DB multiple times.
     """
-    var _env: int = 0  # Will hold pointer to MDB_env
+    # The MDB_env, in C memory. A restore from the database leaves it None,
+    # and the native functions then raise InvalidStateError.
+    var _env: ?cptr = None
     var _dbi: int = 0  # Will hold database handle
     var _max_key_size: int = 0  # Maximum allowed key size
     var _is_open: bool = False
@@ -267,10 +269,10 @@ actor Db(cap: file.WriteFileCap, path: str, max_size: int=10485760):
         open()
 
 
-actor ReadTransaction(env: int, dbi: int, release_fn: action() -> None):
+actor ReadTransaction(env: ?cptr, dbi: int, release_fn: action() -> None):
     """Read-only transaction - multiple allowed concurrently
     """
-    var _txn: int = 0
+    var _txn: ?cptr = None
     var _committed: bool = False
     var _aborted: bool = False
     var _dbi: int = dbi
@@ -348,14 +350,14 @@ actor ReadTransaction(env: int, dbi: int, release_fn: action() -> None):
         _txn = _txn_begin_read(env)
 
 
-actor WriteTransaction(env: int, dbi: int, max_key_size: int, release_fn: action() -> None):
+actor WriteTransaction(env: ?cptr, dbi: int, max_key_size: int, release_fn: action() -> None):
     """Read-write transaction - only one allowed at a time.
 
     A native mutation failure aborts the transaction and releases its writer
     slot before the original error is returned. Later messages sent to the
     transaction fail with InvalidStateError.
     """
-    var _txn: int = 0
+    var _txn: ?cptr = None
     var _committed: bool = False
     var _aborted: bool = False
     var _dbi: int = dbi
@@ -481,15 +483,15 @@ actor WriteTransaction(env: int, dbi: int, max_key_size: int, release_fn: action
         _txn = _txn_begin_write(env)
 
 
-actor ReadCursor(txn_ptr: int, dbi: int):
+actor ReadCursor(txn_ptr: ?cptr, dbi: int):
     """Cursor for read-only iteration over database"""
-    var _cursor: int = 0
+    var _cursor: ?cptr = None
     var _valid: bool = True
 
     def close():
-        if _cursor != 0:
+        if _cursor is not None:
             _cursor_close(_cursor)
-            _cursor = 0
+            _cursor = None
         _valid = False
 
     def mark_invalid():
@@ -530,13 +532,13 @@ actor ReadCursor(txn_ptr: int, dbi: int):
         _cursor = _cursor_open(txn_ptr, dbi)
 
 
-actor WriteCursor(txn_ptr: int, dbi: int, affinity_wtid: int, failure_fn: action() -> None):
+actor WriteCursor(txn_ptr: ?cptr, dbi: int, affinity_wtid: int, failure_fn: action() -> None):
     """Cursor for read-write iteration and modification.
 
     A native mutation failure schedules an abort on the owning transaction.
     """
-    var _cursor: int = 0
-    var _txn_ptr: int = txn_ptr
+    var _cursor: ?cptr = None
+    var _txn_ptr: ?cptr = txn_ptr
     var _dbi: int = dbi
     var _valid: bool = True
     var _failure_fn: action() -> None = failure_fn
@@ -545,13 +547,13 @@ actor WriteCursor(txn_ptr: int, dbi: int, affinity_wtid: int, failure_fn: action
         NotImplemented
 
     def _ensure_open():
-        if _cursor == 0:
+        if _cursor is None:
             _cursor = _cursor_open(_txn_ptr, _dbi)
 
     def close():
-        if _cursor != 0:
+        if _cursor is not None:
             _cursor_close(_cursor)
-            _cursor = 0
+            _cursor = None
         _valid = False
 
     def mark_invalid():
@@ -616,71 +618,71 @@ actor WriteCursor(txn_ptr: int, dbi: int, affinity_wtid: int, failure_fn: action
 
 
 # C extension functions (implemented in lib.ext.c)
-mut def _env_create_and_open(path: str, max_size: int) -> (int, int, int):
-    """Create environment and open database, returns (env_ptr, dbi, max_key_size)"""
+mut def _env_create_and_open(path: str, max_size: int) -> (cptr, int, int):
+    """Create environment and open database, returns (env, dbi, max_key_size)"""
     NotImplemented
 
-mut def _put(env: int, dbi: int, key: bytes, value: bytes) -> None:
+mut def _put(env: ?cptr, dbi: int, key: bytes, value: bytes) -> None:
     NotImplemented
 
-mut def _get(env: int, dbi: int, key: bytes) -> ?bytes:
+mut def _get(env: ?cptr, dbi: int, key: bytes) -> ?bytes:
     NotImplemented
 
-mut def _delete(env: int, dbi: int, key: bytes) -> bool:
+mut def _delete(env: ?cptr, dbi: int, key: bytes) -> bool:
     NotImplemented
 
-mut def _close(env: int, dbi: int) -> None:
+mut def _close(env: ?cptr, dbi: int) -> None:
     NotImplemented
 
-mut def _txn_begin_read(env: int) -> int:
+mut def _txn_begin_read(env: ?cptr) -> cptr:
     NotImplemented
 
-mut def _txn_begin_write(env: int) -> int:
+mut def _txn_begin_write(env: ?cptr) -> cptr:
     NotImplemented
 
-mut def _txn_commit(txn: int) -> None:
+mut def _txn_commit(txn: ?cptr) -> None:
     NotImplemented
 
-mut def _txn_abort(txn: int) -> None:
+mut def _txn_abort(txn: ?cptr) -> None:
     NotImplemented
 
-mut def _txn_put(txn: int, dbi: int, key: bytes, value: bytes) -> None:
+mut def _txn_put(txn: ?cptr, dbi: int, key: bytes, value: bytes) -> None:
     NotImplemented
 
-mut def _txn_get(txn: int, dbi: int, key: bytes) -> ?bytes:
+mut def _txn_get(txn: ?cptr, dbi: int, key: bytes) -> ?bytes:
     NotImplemented
 
-mut def _txn_delete(txn: int, dbi: int, key: bytes) -> bool:
+mut def _txn_delete(txn: ?cptr, dbi: int, key: bytes) -> bool:
     NotImplemented
 
-mut def _cursor_open(txn: int, dbi: int) -> int:
+mut def _cursor_open(txn: ?cptr, dbi: int) -> cptr:
     NotImplemented
 
-mut def _cursor_close(cursor: int) -> None:
+mut def _cursor_close(cursor: ?cptr) -> None:
     NotImplemented
 
-mut def _cursor_first(cursor: int) -> ?(key: bytes, value: bytes):
+mut def _cursor_first(cursor: ?cptr) -> ?(key: bytes, value: bytes):
     NotImplemented
 
-mut def _cursor_last(cursor: int) -> ?(key: bytes, value: bytes):
+mut def _cursor_last(cursor: ?cptr) -> ?(key: bytes, value: bytes):
     NotImplemented
 
-mut def _cursor_next(cursor: int) -> ?(key: bytes, value: bytes):
+mut def _cursor_next(cursor: ?cptr) -> ?(key: bytes, value: bytes):
     NotImplemented
 
-mut def _cursor_prev(cursor: int) -> ?(key: bytes, value: bytes):
+mut def _cursor_prev(cursor: ?cptr) -> ?(key: bytes, value: bytes):
     NotImplemented
 
-mut def _cursor_seek(cursor: int, key: bytes) -> ?(key: bytes, value: bytes):
+mut def _cursor_seek(cursor: ?cptr, key: bytes) -> ?(key: bytes, value: bytes):
     NotImplemented
 
-mut def _cursor_seek_prefix(cursor: int, prefix: bytes) -> ?(key: bytes, value: bytes):
+mut def _cursor_seek_prefix(cursor: ?cptr, prefix: bytes) -> ?(key: bytes, value: bytes):
     NotImplemented
 
-mut def _cursor_put(cursor: int, key: bytes, value: bytes) -> None:
+mut def _cursor_put(cursor: ?cptr, key: bytes, value: bytes) -> None:
     NotImplemented
 
-mut def _cursor_delete(cursor: int) -> None:
+mut def _cursor_delete(cursor: ?cptr) -> None:
     NotImplemented
 
 
@@ -1433,3 +1435,46 @@ def _test_key_size_error_show():
     except Exception as raised:
         testing.assertEqual(str(raised), expected)
         testing.assertEqual(repr(raised), expected_repr)
+
+
+def _test_closed_handles():
+    """Verify that the native functions take a None handle as a closed one.
+
+    A restore from the database gives every environment, transaction and
+    cursor handle back as None. The test passes None where each kind of
+    handle goes. The hypothesis is that using such a handle raises
+    InvalidStateError instead of touching memory that belonged to another
+    process, and that closing or aborting it does nothing.
+    """
+    _close(None, 0)
+    _txn_abort(None)
+    _cursor_close(None)
+
+    def closed[T](f: mut() -> T) -> str:
+        try:
+            f()
+        except InvalidStateError as e:
+            return e.error_message
+        return "no InvalidStateError"
+
+    db = "Database is closed"
+    testing.assertEqual(closed(lambda: _put(None, 0, b"k", b"v")), db)
+    testing.assertEqual(closed(lambda: _get(None, 0, b"k")), db)
+    testing.assertEqual(closed(lambda: _delete(None, 0, b"k")), db)
+    testing.assertEqual(closed(lambda: _txn_begin_read(None)), db)
+    testing.assertEqual(closed(lambda: _txn_begin_write(None)), db)
+    txn = "Transaction is closed"
+    testing.assertEqual(closed(lambda: _txn_commit(None)), txn)
+    testing.assertEqual(closed(lambda: _txn_put(None, 0, b"k", b"v")), txn)
+    testing.assertEqual(closed(lambda: _txn_get(None, 0, b"k")), txn)
+    testing.assertEqual(closed(lambda: _txn_delete(None, 0, b"k")), txn)
+    testing.assertEqual(closed(lambda: _cursor_open(None, 0)), txn)
+    cursor = "Cursor is closed"
+    testing.assertEqual(closed(lambda: _cursor_first(None)), cursor)
+    testing.assertEqual(closed(lambda: _cursor_last(None)), cursor)
+    testing.assertEqual(closed(lambda: _cursor_next(None)), cursor)
+    testing.assertEqual(closed(lambda: _cursor_prev(None)), cursor)
+    testing.assertEqual(closed(lambda: _cursor_seek(None, b"k")), cursor)
+    testing.assertEqual(closed(lambda: _cursor_seek_prefix(None, b"k")), cursor)
+    testing.assertEqual(closed(lambda: _cursor_put(None, b"k", b"v")), cursor)
+    testing.assertEqual(closed(lambda: _cursor_delete(None)), cursor)
