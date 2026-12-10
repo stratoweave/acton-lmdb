@@ -1437,6 +1437,17 @@ def _test_key_size_error_show():
         testing.assertEqual(repr(raised), expected_repr)
 
 
+def _test_path_with_nul():
+    """A path with a NUL byte raises ValueError, as LMDB takes the path as a C
+    string, which would end at the NUL."""
+    message = "no ValueError"
+    try:
+        _env_create_and_open("lmdb_nul_test\x00ignored", 10485760)
+    except ValueError as e:
+        message = e.error_message
+    testing.assertEqual(message, "path contains a NUL byte")
+
+
 def _test_closed_handles():
     """Verify that the native functions take a None handle as a closed one.
 
