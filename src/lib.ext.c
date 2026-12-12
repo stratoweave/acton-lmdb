@@ -16,6 +16,9 @@
 // might run any actor so its ultimately forbidden to rely on TLS - programs
 // shouild only rely on actor state!
 
+static struct B_ValueError lmdbQ_libQ_path_nul_error =
+    STATIC_EXCEPTION(B_ValueError, "path contains a NUL byte");
+
 void lmdbQ_libQ___ext_init__() {
 }
 
@@ -108,6 +111,10 @@ B_tuple lmdbQ_libQ__env_create_and_open(B_str path, int64_t max_size) {
     MDB_txn *txn;
     int rc;
 
+    // Converted first, so that a NUL in the path raises before there is an
+    // environment to close
+    const char* cpath = actStrToCString(path, &lmdbQ_libQ_path_nul_error);
+
     // Create environment
     rc = mdb_env_create(&env);
     if (rc != 0) {
@@ -123,7 +130,6 @@ B_tuple lmdbQ_libQ__env_create_and_open(B_str path, int64_t max_size) {
     }
 
     // Open environment
-    const char* cpath = (const char*)fromB_str(path);
     // Create directory if it doesn't exist
     mkdir(cpath, 0755);
 
