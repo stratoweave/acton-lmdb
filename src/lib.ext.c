@@ -77,6 +77,28 @@ static MDB_cursor *lmdb_cursor(void *cursor) {
     return cursor;
 }
 
+static struct B_MemoryError lmdbQ_libQ_copy_failed_error =
+    STATIC_EXCEPTION(B_MemoryError, "Unable to copy a key or value");
+
+// Points v at the nbytes bytes of b. A node is copied to malloc memory, which
+// is stored in *copy for the caller to free once LMDB has read it. If the copy
+// cannot be allocated, this frees held, a copy the caller made before, and
+// raises MemoryError.
+static void lmdb_val(MDB_val *v, B_bytes b, unsigned char **copy, unsigned char *held) {
+    v->mv_size = (size_t)b->nbytes;
+    if (b->bytes != NULL) {
+        v->mv_data = b->bytes;
+        return;
+    }
+    *copy = malloc(v->mv_size);
+    if (*copy == NULL) {
+        free(held);
+        RAISE_EXC(&lmdbQ_libQ_copy_failed_error);
+    }
+    actBytesCopyTo(*copy, b);
+    v->mv_data = *copy;
+}
+
 /* Method dispatch target for proc def _pin_affinity() in WriteTransaction */
 $R lmdbQ_libQ_WriteTransactionD__pin_affinityG_local(lmdbQ_libQ_WriteTransaction self, $Cont c$cont) {
     pin_actor_affinity();
@@ -175,19 +197,24 @@ B_NoneType lmdbQ_libQ__put($WORD env_ptr, int64_t dbi, B_bytes key, B_bytes valu
     MDB_env *env = lmdb_env(env_ptr);
     MDB_txn *txn;
     MDB_val mkey, mval;
+    unsigned char *key_copy = NULL, *value_copy = NULL;
     int rc;
+
+    // Read before the transaction begins, which a MemoryError would leave
+    // open
+    lmdb_val(&mkey, key, &key_copy, NULL);
+    lmdb_val(&mval, value, &value_copy, key_copy);
 
     rc = mdb_txn_begin(env, NULL, 0, &txn);
     if (rc != 0) {
+        free(key_copy);
+        free(value_copy);
         raise_lmdb_error("mdb_txn_begin(put)", rc);
     }
 
-    mkey.mv_size = key->nbytes;
-    mkey.mv_data = key->str;
-    mval.mv_size = value->nbytes;
-    mval.mv_data = value->str;
-
     rc = mdb_put(txn, (MDB_dbi)dbi, &mkey, &mval, 0);
+    free(key_copy);
+    free(value_copy);
     if (rc != 0) {
         mdb_txn_abort(txn);
         raise_lmdb_error("mdb_put", rc);
@@ -205,17 +232,21 @@ B_bytes lmdbQ_libQ__get($WORD env_ptr, int64_t dbi, B_bytes key) {
     MDB_env *env = lmdb_env(env_ptr);
     MDB_txn *txn;
     MDB_val mkey, mval;
+    unsigned char *key_copy = NULL;
     int rc;
+
+    // Read before the transaction begins, which a MemoryError would leave
+    // open
+    lmdb_val(&mkey, key, &key_copy, NULL);
 
     rc = mdb_txn_begin(env, NULL, MDB_RDONLY, &txn);
     if (rc != 0) {
+        free(key_copy);
         raise_lmdb_error("mdb_txn_begin(get)", rc);
     }
 
-    mkey.mv_size = key->nbytes;
-    mkey.mv_data = key->str;
-
     rc = mdb_get(txn, (MDB_dbi)dbi, &mkey, &mval);
+    free(key_copy);
 
     if (rc == MDB_NOTFOUND) {
         mdb_txn_abort(txn);  // Safe to abort when no data returned
@@ -235,17 +266,21 @@ bool lmdbQ_libQ__delete($WORD env_ptr, int64_t dbi, B_bytes key) {
     MDB_env *env = lmdb_env(env_ptr);
     MDB_txn *txn;
     MDB_val mkey;
+    unsigned char *key_copy = NULL;
     int rc;
+
+    // Read before the transaction begins, which a MemoryError would leave
+    // open
+    lmdb_val(&mkey, key, &key_copy, NULL);
 
     rc = mdb_txn_begin(env, NULL, 0, &txn);
     if (rc != 0) {
+        free(key_copy);
         raise_lmdb_error("mdb_txn_begin(delete)", rc);
     }
 
-    mkey.mv_size = key->nbytes;
-    mkey.mv_data = key->str;
-
     rc = mdb_del(txn, (MDB_dbi)dbi, &mkey, NULL);
+    free(key_copy);
     if (rc == MDB_NOTFOUND) {
         mdb_txn_abort(txn);
         return false;
@@ -320,13 +355,14 @@ B_NoneType lmdbQ_libQ__txn_abort($WORD txn_ptr) {
 B_NoneType lmdbQ_libQ__txn_put($WORD txn_ptr, int64_t dbi, B_bytes key, B_bytes value) {
     MDB_txn *txn = lmdb_txn(txn_ptr);
     MDB_val mkey, mval;
+    unsigned char *key_copy = NULL, *value_copy = NULL;
 
-    mkey.mv_size = key->nbytes;
-    mkey.mv_data = key->str;
-    mval.mv_size = value->nbytes;
-    mval.mv_data = value->str;
+    lmdb_val(&mkey, key, &key_copy, NULL);
+    lmdb_val(&mval, value, &value_copy, key_copy);
 
     int rc = mdb_put(txn, (MDB_dbi)dbi, &mkey, &mval, 0);
+    free(key_copy);
+    free(value_copy);
     if (rc != 0) {
         raise_lmdb_error("mdb_put(txn)", rc);
     }
@@ -336,11 +372,12 @@ B_NoneType lmdbQ_libQ__txn_put($WORD txn_ptr, int64_t dbi, B_bytes key, B_bytes 
 B_bytes lmdbQ_libQ__txn_get($WORD txn_ptr, int64_t dbi, B_bytes key) {
     MDB_txn *txn = lmdb_txn(txn_ptr);
     MDB_val mkey, mval;
+    unsigned char *key_copy = NULL;
 
-    mkey.mv_size = key->nbytes;
-    mkey.mv_data = key->str;
+    lmdb_val(&mkey, key, &key_copy, NULL);
 
     int rc = mdb_get(txn, (MDB_dbi)dbi, &mkey, &mval);
+    free(key_copy);
     if (rc == MDB_NOTFOUND) {
         return (B_bytes)B_None;
     } else if (rc != 0) {
@@ -354,11 +391,12 @@ B_bytes lmdbQ_libQ__txn_get($WORD txn_ptr, int64_t dbi, B_bytes key) {
 bool lmdbQ_libQ__txn_delete($WORD txn_ptr, int64_t dbi, B_bytes key) {
     MDB_txn *txn = lmdb_txn(txn_ptr);
     MDB_val mkey;
+    unsigned char *key_copy = NULL;
 
-    mkey.mv_size = key->nbytes;
-    mkey.mv_data = key->str;
+    lmdb_val(&mkey, key, &key_copy, NULL);
 
     int rc = mdb_del(txn, (MDB_dbi)dbi, &mkey, NULL);
+    free(key_copy);
     if (rc == MDB_NOTFOUND) {
         return false;
     } else if (rc != 0) {
@@ -452,11 +490,13 @@ B_tuple lmdbQ_libQ__cursor_seek($WORD cursor_ptr, B_bytes seek_key) {
     MDB_cursor *cursor = lmdb_cursor(cursor_ptr);
     MDB_val key, val;
 
-    key.mv_size = seek_key->nbytes;
-    key.mv_data = seek_key->str;
+    unsigned char *key_copy = NULL;
+    lmdb_val(&key, seek_key, &key_copy, NULL);
 
-    // MDB_SET_RANGE positions at key or next key if not found
+    // MDB_SET_RANGE positions at key or next key if not found, and points
+    // key at the key in the database
     int rc = mdb_cursor_get(cursor, &key, &val, MDB_SET_RANGE);
+    free(key_copy);
     if (rc == MDB_NOTFOUND) {
         return (B_tuple)B_None;
     } else if (rc != 0) {
@@ -471,11 +511,15 @@ B_tuple lmdbQ_libQ__cursor_seek_prefix($WORD cursor_ptr, B_bytes prefix) {
     MDB_cursor *cursor = lmdb_cursor(cursor_ptr);
     MDB_val key, val;
 
-    key.mv_size = prefix->nbytes;
-    key.mv_data = prefix->str;
+    unsigned char *prefix_copy = NULL;
+    lmdb_val(&key, prefix, &prefix_copy, NULL);
+    const void *prefix_data = key.mv_data;
 
-    // MDB_SET_RANGE positions at key or next key if not found
+    // MDB_SET_RANGE positions at key or next key if not found, and points
+    // key at the key in the database
     int rc = mdb_cursor_get(cursor, &key, &val, MDB_SET_RANGE);
+    if (rc != 0)
+        free(prefix_copy);
     if (rc == MDB_NOTFOUND) {
         return (B_tuple)B_None;
     } else if (rc != 0) {
@@ -483,8 +527,10 @@ B_tuple lmdbQ_libQ__cursor_seek_prefix($WORD cursor_ptr, B_bytes prefix) {
     }
 
     // Check if the key starts with the prefix
-    if (key.mv_size >= prefix->nbytes &&
-        memcmp(key.mv_data, prefix->str, prefix->nbytes) == 0) {
+    bool match = key.mv_size >= (size_t)prefix->nbytes &&
+                 memcmp(key.mv_data, prefix_data, (size_t)prefix->nbytes) == 0;
+    free(prefix_copy);
+    if (match) {
         return $NEWTUPLE(2, actBytesFromCStringLengthCopy(key.mv_data, key.mv_size),
                             actBytesFromCStringLengthCopy(val.mv_data, val.mv_size));
     }
@@ -495,13 +541,14 @@ B_tuple lmdbQ_libQ__cursor_seek_prefix($WORD cursor_ptr, B_bytes prefix) {
 B_NoneType lmdbQ_libQ__cursor_put($WORD cursor_ptr, B_bytes key, B_bytes value) {
     MDB_cursor *cursor = lmdb_cursor(cursor_ptr);
     MDB_val mkey, mval;
+    unsigned char *key_copy = NULL, *value_copy = NULL;
 
-    mkey.mv_size = key->nbytes;
-    mkey.mv_data = key->str;
-    mval.mv_size = value->nbytes;
-    mval.mv_data = value->str;
+    lmdb_val(&mkey, key, &key_copy, NULL);
+    lmdb_val(&mval, value, &value_copy, key_copy);
 
     int rc = mdb_cursor_put(cursor, &mkey, &mval, 0);
+    free(key_copy);
+    free(value_copy);
     if (rc != 0) {
         raise_lmdb_error("mdb_cursor_put", rc);
     }
